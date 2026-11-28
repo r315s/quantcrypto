@@ -1,1 +1,1 @@
-"""Backtest : exécution, coûts, portefeuilles (phase 3). Seul le coût de funding est déjà écrit."""
+"""Backtest : ce que le moteur voit du marché, portefeuilles, coûts, métriques, journal des expériences."""
