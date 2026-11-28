@@ -1,0 +1,125 @@
+# Configuration par défaut du projet.
+# Chaque sortie (rapport, plus tard chaque expérience) enregistre l'empreinte de ce fichier :
+# deux résultats ne sont comparables que s'ils portent la même empreinte.
+
+project:
+  seed: 42                      # graine aléatoire unique, pour que tout soit rejouable
+
+paths:
+  data_dir: data                # données locales (hors git)
+  reports_dir: reports          # rapports générés (hors git)
+
+data:
+  exchange: binance             # nom du jeu de données local : data/parquet/<exchange>/
+  source: binance_vision        # binance_vision = archives publiques (contrats radiés inclus)
+                                # ccxt           = API d'un exchange (contrats encore cotés seulement)
+  ccxt_exchange: bybit          # utilisé seulement si source = ccxt (bybit, okx, binanceusdm...)
+  quote: USDT
+  start_date: "2020-01-01"
+  # Date de fin FIGÉE (dernier jour UTC inclus). On ne la laisse pas glisser avec « aujourd'hui » :
+  # sinon la frontière du holdout bougerait toute seule et des données de test finiraient
+  # dans la recherche. Pour ajouter des mois plus tard, on change cette date à la main.
+  end_date: "2026-10-31"
+  # klines = bougies journalières ; klines_1h = bougies horaires (prix d'exécution du backtest).
+  # L'ordre compte : les bougies horaires s'appuient sur les journalières, déjà nettoyées.
+  datasets: [klines, funding, open_interest, klines_1h]
+  symbols: null                 # null = tous les perpétuels ; sinon une liste (pratique pour tester)
+
+download:
+  max_workers: 64               # téléchargements simultanés
+  timeout_s: 30
+  max_retries: 5
+  keep_raw:                     # garder les .zip d'origine dans data/raw/ ?
+    klines: true
+    funding: true
+    open_interest: false        # des centaines de milliers de petits fichiers : on ne garde que le résumé journalier
+    klines_1h: true
+
+validation:
+  # Holdout = les 12 derniers mois. VERROUILLÉ : par défaut, toute lecture de données s'arrête
+  # la veille de cette date. Seule l'évaluation finale (phase 5) a le droit de passer outre.
+  holdout_start: "2025-11-01"
+  # Premier jour utilisé par la recherche. Avant, il y a trop peu de contrats pour former des
+  # groupes : l'univers compte au moins `universe.min_size` contrats sans interruption depuis le
+  # 2020-11-22. Les données plus anciennes servent seulement d'historique aux fenêtres de calcul.
+  research_start: "2020-12-01"
+
+execution:
+  # Le signal du jour J est calculé à minuit UTC (clôture de la bougie journalière). Le marché ne
+  # ferme jamais : le prix d'ouverture de J + 1 EST le prix de clôture de J. Exécuter « à
+  # l'ouverture suivante » reviendrait donc à traiter au prix qui a servi au calcul. On impose
+  # un délai entre le calcul du signal et l'exécution.
+  delay_hours: 1
+
+backtest:
+  # Le capital n'intervient que dans le slippage : plus on traite gros par rapport au volume
+  # du contrat, plus on déplace le prix contre soi.
+  capital_usd: 100000
+  quantile: 0.10                # part de l'univers dans chaque groupe extrême (0.10 = déciles)
+  fee_bps: 5.0                  # frais « taker » : 0,05 % du montant de chaque transaction
+  half_spread_bps: 2.0          # demi-écart entre le meilleur acheteur et le meilleur vendeur
+  impact_coefficient: 1.0       # impact de marché = coefficient x volatilité journalière
+                                #                    x racine(montant traité / volume moyen journalier)
+  delisting_penalty: 0.05       # perte supplémentaire quand une radiation ferme la position de force
+  cost_multipliers: [1.0, 2.0]  # x1 = hypothèse centrale ; x2 = test de résistance (frais, slippage, pénalité)
+  rebalance_days: [1, 7]        # rebalancement quotidien et hebdomadaire
+  label_horizons: [1, 3, 7]     # horizons, en jours, des rendements futurs servant à mesurer une feature
+  suspicious_sharpe: 2.0        # au-delà, après coûts, un résultat est traité comme un bug probable
+
+universe:
+  # L'univers est recalculé chaque jour avec les seules données connues ce jour-là.
+  top_n: 100                    # on garde au plus les 100 contrats les plus échangés
+  min_size: 50                  # taille minimale exigée chaque jour à partir de validation.research_start
+                                # (un décile de 50 contrats en compte 5 ; avec 30, il n'en compterait que 3)
+  liquidity_window: 30          # classement sur le volume moyen en USDT des 30 derniers jours
+  min_adv_usd: 5000000          # volume moyen minimal sur cette fenêtre, en USDT par jour
+  min_history_days: 62          # jours consécutifs de cotation exigés : la plus longue fenêtre de
+                                # feature (momentum 60 jours + 1 jour sauté) demande 62 clôtures
+  # Plancher de volatilité annualisée. Il écarte, sans regarder le futur, les actifs dont le prix
+  # est quasi fixe : stablecoins, et jetons au cours artificiellement figé (constaté sur ZKJ et
+  # BR en 2025, juste avant leur effondrement). Avec une pondération par l'inverse de la
+  # volatilité, un tel actif recevrait un poids énorme. Les vrais altcoins sont au-dessus de
+  # 25 % dans 99,9 % des cas ; l'USDC est à 1 %.
+  min_annual_vol: 0.20
+  # Types de contrats admis, d'après la liste officielle de l'exchange (config/reference/).
+  # Écarte les perpétuels sur actions et matières premières (TRADIFI_PERPETUAL) et les indices.
+  # Listes vides = pas de filtre par type (pour un exchange sans liste officielle).
+  allowed_contract_types: [PERPETUAL]
+  allowed_underlying_types: [COIN]
+  exclude_symbols:
+    - BTCUSDT                   # les deux géants : hors du champ de l'étude (altcoins)
+    - ETHUSDT
+    - USDCUSDT                  # stablecoin
+    - PAXGUSDT                  # jetons adossés à l'or : suivent l'or, pas le marché crypto
+    - XAUTUSDT
+    - BLUEBIRDUSDT              # anciens paniers d'actifs (indices), absents de la liste officielle
+    - FOOTBALLUSDT
+    - DOTECOUSDT
+
+features:
+  # Toutes les fenêtres sont en jours et ne regardent que le passé.
+  momentum_windows: [7, 14, 30, 60]
+  momentum_skip: 1              # le momentum ignore le dernier jour, laissé à l'effet de retournement
+  reversal_windows: [1, 3]
+  volatility_window: 30
+  volume_short_window: 7
+  volume_long_window: 30
+  funding_window: 7
+  open_interest_window: 7
+  # L'open interest n'existe dans les archives qu'à partir de décembre 2021. Les features qui en
+  # dépendent ne sont définies qu'à partir de cette date, et forment un second jeu de features
+  # (« with_oi ») : ainsi l'absence de données ne peut pas servir d'indicateur de période.
+  open_interest_start: "2022-01-01"
+  regime_symbol: BTCUSDT        # le marché de référence pour les variables de régime
+  regime_window: 30
+  normalization: rank           # rank (rang dans la journée) ou zscore (écart à la moyenne de la journée)
+
+quality:
+  # Seuils du contrôle qualité. Ils servent à SIGNALER, jamais à supprimer : en crypto,
+  # une chute de 99 % peut être vraie (LUNA en mai 2022).
+  episode_gap_days: 7           # trou de plus de 7 jours = radiation puis recotation (nouvel épisode)
+  return_up: 2.0                # rendement journalier supérieur à +200 %
+  return_down: -0.7             # rendement journalier inférieur à -70 %
+  wick_ratio: 3.0               # mèche : plus haut > 3 x corps, ou plus bas < corps / 3
+  open_gap: 0.05                # écart ouverture / clôture de la veille supérieur à 5 % (marché ouvert 24 h/24)
+  funding_abs: 0.02             # taux de funding supérieur à 2 % par période, en valeur absolue

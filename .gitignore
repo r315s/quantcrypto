@@ -1,0 +1,56 @@
+# Données locales : volumineuses et re-téléchargeables, jamais versionnées
+/data/
+
+# Sorties générées (rapports, figures) : reproductibles à partir du code et de la config
+/reports/*
+!/reports/.gitkeep
+
+# Fichiers lourds ou binaires : rien de tout cela n'a sa place dans le dépôt
+*.parquet
+*.feather
+*.zip
+*.gz
+*.7z
+*.pkl
+*.pickle
+*.joblib
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.sqlite
+*.db
+*.png
+*.mp4
+
+# Secrets : aucune clé, aucun mot de passe, aucun jeton ne doit entrer dans le dépôt
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+id_rsa*
+id_ed25519*
+*.secret
+secrets.*
+credentials.*
+api_keys.*
+*.token
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Éditeurs et systèmes
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

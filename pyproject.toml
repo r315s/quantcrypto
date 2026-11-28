@@ -1,0 +1,33 @@
+[project]
+name = "quantcrypto"
+version = "0.1.0"
+description = "Recherche quantitative cross-sectionnelle sur les contrats perpétuels USDT. Aucun trading réel."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "ccxt>=4.4",
+    "matplotlib>=3.9",
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "pyarrow>=17",
+    "pyyaml>=6.0",
+    "requests[socks]>=2.32",
+]
+
+[project.scripts]
+quantcrypto = "quantcrypto.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quantcrypto"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["network: test qui a besoin d'Internet (ignoré par défaut, lancer avec -m network)"]
+addopts = "-m 'not network'"

@@ -1,0 +1,19 @@
+# Exemple de variante : mêmes réglages que default.yaml, mais sur Bybit, par son API (ccxt).
+#
+#   uv run quantcrypto --config config/bybit.yaml download
+#   uv run quantcrypto --config config/bybit.yaml qc
+#
+# ATTENTION : une API ne connaît que les contrats encore cotés aujourd'hui. Un historique
+# construit ainsi souffre du biais du survivant et ne doit pas servir seul à un backtest.
+extends: default.yaml
+
+data:
+  exchange: bybit               # les tables vont dans data/parquet/bybit/
+  source: ccxt
+  ccxt_exchange: bybit
+
+universe:
+  # Pas de liste officielle des types de contrats pour Bybit dans config/reference/ :
+  # le filtre par type est désactivé, restent la liste d'exclusions et le plancher de volatilité.
+  allowed_contract_types: []
+  allowed_underlying_types: []
