@@ -15,7 +15,7 @@ publiques, construit des signaux et les teste sur le passé.
 | 2 | Univers, features et tests anti look-ahead | faite |
 | 3 | Baselines et moteur de backtest avec coûts | faite |
 | 4 | Modèles ML et validation walk-forward | faite : aucun edge crédible |
-| 5 | Rapport, robustesse, puis évaluation unique sur le holdout | à faire |
+| 5 | Rapport, robustesse, puis évaluation unique sur le holdout | faite : échec sur le holdout, pas de paper trading |
 
 ## Installation et commandes
 
@@ -546,3 +546,45 @@ Références sur les mêmes périodes : funding +0,75 (P1) et +0,65 (P2) ; BTC a
 fixés d'avance. Les modèles classent bien les contrats (ils évitent surtout les plus volatils),
 mais les rares envolées des contrats vendus et les coûts effacent le gain. Le funding, meilleure
 stratégie du projet, a un Deflated Sharpe de 32 % après 49 essais, loin des 95 % requis.
+
+
+## Phase 5 : robustesse du funding et lecture unique du holdout
+
+```powershell
+uv run quantcrypto robustness              # 5A, période de recherche seulement
+uv run quantcrypto plan experiments/holdout_criteria.md
+uv run quantcrypto holdout                 # 5B : refuse de tourner une seconde fois
+uv run quantcrypto holdout --report-only   # refait le rapport à partir des résultats enregistrés
+```
+
+Rapport : `reports/phase5/binance/phase5_report.html`. Les définitions de la robustesse
+(`experiments/plan_phase5.md`) et les critères du holdout (`experiments/holdout_criteria.md`) ont
+été écrits et inscrits au journal **avant** les lancements. Les critères du holdout ont même été
+écrits avant les résultats de robustesse.
+
+**Robustesse (recherche, compte de 1 000 USD).** Sharpe de 1,27 après coûts ; positif à coûts × 2
+et × 3 pour 1 000, 10 000 et 100 000 USD ; positif 4 années sur 5 (2025 : −0,11) ; 0,64 sans les
+10 contrats qui ont le plus rapporté, mais −0,17 avant coûts : sans eux, il ne vivait que du
+funding encaissé.
+
+**Holdout (2025-11-01 → 2026-10-30), compte neuf de 1 000 USD.**
+
+| Stratégie | Sharpe après coûts | Rendement | Pire chute | Verdict |
+|---|---|---|---|---|
+| Funding | −1,65 | −57,5 % | −64,5 % | échec |
+| LightGBM depuis 2022 | −1,21 | −51,8 % | −60,3 % | échec |
+| BTC acheté et conservé | −0,66 | −31,5 % | −47,3 % | référence |
+| Univers équipondéré | +0,23 | +0,9 % | −32,3 % | référence |
+
+Le funding a encaissé +127 % par an de funding et perdu −197 % par an sur les prix ; LightGBM a
+fait l'inverse (+28 % sur les prix, −84 % de funding). Le contrôle de cohérence est passé : le
+funding rejoué sur la recherche avec le holdout chargé redonne exactement le Sharpe de la phase 4.
+
+**Paper trading : non recommandé**, selon la règle fixée avant la lecture (les trois conditions
+de robustesse sont remplies, mais la stratégie a échoué sur le holdout).
+
+Deux remarques sur le déroulement : le fichier `holdout_summary.json` (IC du modèle, couverture
+des règles) a été reconstitué à partir du journal et du premier rapport, car la première version
+du code ne l'enregistrait pas ; aucune donnée du holdout n'a été relue après la lecture unique.
+Limite : les connaissances de l'assistant qui a mené le projet couvrent une partie du holdout
+(environ jusqu'à mi-2026) ; elles n'ont servi à aucun choix.

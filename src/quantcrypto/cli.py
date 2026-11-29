@@ -6,6 +6,8 @@
     uv run quantcrypto features     univers et features : rapport et contrôle anti look-ahead
     uv run quantcrypto backtest     moteur de backtest, IC des features et stratégies de référence
     uv run quantcrypto models       phase 4 : modèles en walk-forward et verdict
+    uv run quantcrypto robustness   phase 5A : robustesse du funding
+    uv run quantcrypto holdout      phase 5B : lecture unique du holdout
     uv run quantcrypto plan         inscrit au journal l'empreinte d'un plan d'expériences
     uv run quantcrypto compare      compare deux jeux de données (deux exchanges, par exemple)
     uv run quantcrypto reference    met à jour la liste officielle des contrats (à partir d'un fichier JSON)
@@ -100,6 +102,46 @@ def _cmd_models(args: argparse.Namespace) -> int:
     return 1 if study.suspicious() else 0
 
 
+def _cmd_robustness(args: argparse.Namespace) -> int:
+    from quantcrypto.models import robustness as rb
+    from quantcrypto.reports.phase5_report import report_dir, write_report
+
+    cfg = load_config(args.config)
+    result = rb.run_robustness(cfg)
+    rb.save_tables(result, report_dir(cfg))
+    print(result.summary.round(3).to_string(index=False))
+    from quantcrypto.models.holdout import load_saved
+
+    print(f"\nRapport : {write_report(cfg, rb.load_tables(report_dir(cfg)), load_saved(report_dir(cfg)))}")
+    return 0
+
+
+def _cmd_holdout(args: argparse.Namespace) -> int:
+    from quantcrypto.models import holdout as ho
+    from quantcrypto.models.robustness import load_tables
+    from quantcrypto.reports.phase5_report import report_dir, write_report
+
+    cfg = load_config(args.config)
+    tables = load_tables(report_dir(cfg))
+    if tables is None:
+        print("Lancer d'abord « quantcrypto robustness » : la règle du paper trading en a besoin.")
+        return 1
+    directory = report_dir(cfg)
+    if args.report_only:  # régénère le rapport à partir des résultats enregistrés, sans relire le holdout
+        saved = ho.load_saved(directory)
+        if saved is None:
+            print("Aucun résultat de lecture enregistré.")
+            return 1
+        print(f"Rapport : {write_report(cfg, tables, saved)}")
+        return 0
+    read = ho.run_holdout(cfg)  # refuse de tourner une seconde fois
+    ho.save_tables(read, directory)
+    print(read.results.round(3).to_string(index=False))
+    print(f"\nVerdict : {read.verdict}")
+    print(f"Rapport : {write_report(cfg, tables, ho.load_saved(directory))}")
+    return 0
+
+
 def _cmd_plan(args: argparse.Namespace) -> int:
     from quantcrypto.backtest import journal
 
@@ -139,7 +181,10 @@ def _cmd_trading_rules(args: argparse.Namespace) -> int:
     store = Store(cfg)
     with open(args.from_json, encoding="utf-8") as handle:
         official = tr.rules_from_exchange_info(json.load(handle), cfg.data.quote)
-    symbols = sorted(store.read(KLINES.name, columns=["symbol"])["symbol"].unique())
+    # Les contrats vus pendant la recherche, plus tous ceux de l'instantané officiel (cotés plus tard, par
+    # exemple pendant le holdout). Seuls les noms de l'instantané sont lus : aucune donnée du holdout.
+    research = set(store.read(KLINES.name, columns=["symbol"])["symbol"].unique())
+    symbols = sorted(research | set(official["symbol"]))
     inferred = tr.infer_steps(store.read(KLINES_1H.name, columns=["symbol", "volume"]))
     frame = tr.build_trading_rules(official, inferred, symbols, cfg.backtest.default_min_notional_usd, args.snapshot)
     tr.write_rules(frame, tr.rules_path(cfg))
@@ -206,6 +251,13 @@ def main(argv: list[str] | None = None) -> int:
 
     models = commands.add_parser("models", help="phase 4 : modèles en walk-forward, références, Deflated Sharpe (tout est journalisé)")
     models.set_defaults(func=_cmd_models)
+
+    robustness = commands.add_parser("robustness", help="phase 5A : robustesse de la stratégie funding (période de recherche)")
+    robustness.set_defaults(func=_cmd_robustness)
+
+    holdout = commands.add_parser("holdout", help="phase 5B : lecture UNIQUE du holdout (refuse de tourner deux fois)")
+    holdout.add_argument("--report-only", action="store_true", help="refaire le rapport à partir des résultats déjà enregistrés")
+    holdout.set_defaults(func=_cmd_holdout)
 
     plan = commands.add_parser("plan", help="inscrit au journal l'empreinte d'un plan d'expériences, avant de le lancer")
     plan.add_argument("path", help="fichier du plan, par exemple experiments/plan_phase4.md")
