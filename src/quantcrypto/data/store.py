@@ -112,16 +112,20 @@ class Store:
         _atomic_write_parquet(out, self.path(table))
         return self.path(table)
 
-    def read(self, table: str, *, include_holdout: bool = False) -> pd.DataFrame:
+    def read(self, table: str, *, include_holdout: bool = False, columns: list[str] | None = None) -> pd.DataFrame:
         """Lit une table.
 
         Par défaut, les lignes du holdout (à partir de `validation.holdout_start`) sont
         retirées : le code de recherche ne peut pas les voir, même par accident. Seuls deux
         usages ont le droit de passer `include_holdout=True` : le contrôle d'intégrité des
         données, et l'évaluation finale unique de la phase 5.
+
+        `columns` : ne lire que ces colonnes (utile pour les grosses tables). La colonne de
+        date est toujours lue : c'est elle qui sert à retirer le holdout.
         """
         spec = TABLES[table]
-        df = pd.read_parquet(self.path(table))
+        wanted = None if columns is None else list(dict.fromkeys([*columns, spec.time_col]))
+        df = pd.read_parquet(self.path(table), columns=wanted)
         if not include_holdout:
             cutoff = pd.Timestamp(self.cfg.validation.holdout_start)
             df = df[df[spec.time_col] < cutoff].reset_index(drop=True)

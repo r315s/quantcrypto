@@ -23,6 +23,10 @@ DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "default.yaml"
 
 KNOWN_DATASETS = ("klines", "funding", "open_interest", "klines_1h")
 KNOWN_SOURCES = ("binance_vision", "ccxt")
+# Sections qui déterminent les données, l'univers, les features et l'instant d'exécution. Leur
+# empreinte commune identifie « le terrain de jeu » d'une stratégie : ajouter un réglage de
+# modèle ou de rapport ne la change pas, toucher à l'univers ou aux features la change.
+RESEARCH_SECTIONS = ("data", "validation", "execution", "universe", "features")
 
 
 class ConfigError(ValueError):
@@ -74,7 +78,13 @@ class ExecutionConfig:
 @dataclass(frozen=True)
 class BacktestConfig:
     capital_usd: float
+    sensitivity_capital_usd: float
     quantile: float
+    max_weight: float
+    control_weight: float
+    holding_days: int
+    min_trade_weight: float
+    default_min_notional_usd: float
     fee_bps: float
     half_spread_bps: float
     impact_coefficient: float
@@ -127,6 +137,29 @@ class FeaturesConfig:
 
 
 @dataclass(frozen=True)
+class ModelConfig:
+    target_horizon: int
+    embargo_days: int
+    min_train_days: int
+    validation_days: int
+    ridge_lambdas: tuple[float, ...]
+    lgbm_n_estimators: tuple[int, ...]
+    lgbm_min_data_in_leaf: tuple[int, ...]
+    lgbm_max_depth: int
+    lgbm_num_leaves: int
+    lgbm_learning_rate: float
+    lgbm_feature_fraction: float
+    lgbm_bagging_fraction: float
+    lgbm_lambda_l2: float
+    lgbm_num_threads: int
+    win_margin: float
+    win_probability: float
+    min_deflated_sharpe: float
+    bootstrap_block_days: int
+    bootstrap_draws: int
+
+
+@dataclass(frozen=True)
 class QualityConfig:
     episode_gap_days: int
     return_up: float
@@ -147,8 +180,10 @@ class Config:
     backtest: BacktestConfig
     universe: UniverseConfig
     features: FeaturesConfig
+    model: ModelConfig
     quality: QualityConfig
     fingerprint: str  # empreinte du contenu de la config
+    research_fingerprint: str  # empreinte de ce qui définit les données, l'univers, les features et l'exécution
     root: Path  # dossier par rapport auquel les chemins relatifs sont résolus
 
     def _resolve(self, value: str) -> Path:
@@ -226,7 +261,7 @@ def fingerprint_of(raw: dict) -> str:
 
 def parse_config(raw: dict, root: Path = PROJECT_ROOT) -> Config:
     sections = {
-        "project", "paths", "data", "download", "validation", "execution", "backtest", "universe", "features", "quality",
+        "project", "paths", "data", "download", "validation", "execution", "backtest", "universe", "features", "model", "quality",
     }  # fmt: skip
     unknown = sorted(set(raw) - sections)
     if unknown:
@@ -263,6 +298,44 @@ def parse_config(raw: dict, root: Path = PROJECT_ROOT) -> Config:
         raise ConfigError("les coûts de la section backtest ne peuvent pas être négatifs")
     if backtest.capital_usd <= 0 or not backtest.cost_multipliers or min(backtest.cost_multipliers) < 0:
         raise ConfigError("backtest.capital_usd doit être positif et backtest.cost_multipliers non vide et positif")
+    if backtest.sensitivity_capital_usd <= 0:
+        raise ConfigError("backtest.sensitivity_capital_usd doit être positif")
+    if not 0 < backtest.max_weight <= backtest.control_weight <= 1:
+        raise ConfigError("il faut 0 < backtest.max_weight <= backtest.control_weight <= 1")
+    if int(backtest.holding_days) != backtest.holding_days or backtest.holding_days < 1:
+        raise ConfigError("backtest.holding_days doit être un entier d'au moins 1")
+    if backtest.min_trade_weight < 0 or backtest.default_min_notional_usd < 0:
+        raise ConfigError("backtest.min_trade_weight et backtest.default_min_notional_usd ne peuvent pas être négatifs")
+
+    def _floats(values: Any) -> tuple[float, ...]:
+        if isinstance(values, (str, int, float)) or not values:
+            raise ConfigError(f"une liste non vide de nombres est attendue, pas {values!r}")
+        return tuple(float(v) for v in values)
+
+    model = _section(
+        ModelConfig,
+        raw.get("model"),
+        "model",
+        {"ridge_lambdas": _floats, "lgbm_n_estimators": _to_int_tuple, "lgbm_min_data_in_leaf": _to_int_tuple},
+    )
+    if model.target_horizon < 1 or model.embargo_days < 0:
+        raise ConfigError("il faut model.target_horizon >= 1 et model.embargo_days >= 0")
+    gap = model.target_horizon + 2 + model.embargo_days
+    if model.validation_days < 30 or model.min_train_days < model.validation_days + gap + 30:
+        raise ConfigError(
+            "model.min_train_days est trop court : il faut y loger la validation (au moins 30 jours), "
+            f"les {gap} jours de purge et d'embargo, et au moins 30 jours d'entraînement"
+        )
+    for name in ("ridge_lambdas", "lgbm_n_estimators", "lgbm_min_data_in_leaf"):
+        values = getattr(model, name)
+        if list(values) != sorted(set(values)) or min(values) <= 0:
+            raise ConfigError(f"model.{name} doit être une liste croissante de valeurs strictement positives")
+    if not (0 < model.lgbm_feature_fraction <= 1 and 0 < model.lgbm_bagging_fraction <= 1 and model.lgbm_learning_rate > 0):
+        raise ConfigError("model : les fractions de LightGBM doivent être dans ]0, 1] et le pas d'apprentissage positif")
+    if not (0 < model.win_probability < 1 and 0 < model.min_deflated_sharpe < 1 and model.bootstrap_draws > 0):
+        raise ConfigError("model : win_probability et min_deflated_sharpe doivent être dans ]0, 1[")
+    if model.bootstrap_block_days < 1:
+        raise ConfigError("model.bootstrap_block_days doit valoir au moins 1")
     if universe.min_size <= 0 or universe.min_size > universe.top_n:
         raise ConfigError("il faut 0 < universe.min_size <= universe.top_n")
     if features.normalization not in ("rank", "zscore"):
@@ -321,8 +394,10 @@ def parse_config(raw: dict, root: Path = PROJECT_ROOT) -> Config:
         backtest=backtest,
         universe=universe,
         features=features,
+        model=model,
         quality=_section(QualityConfig, raw.get("quality"), "quality"),
         fingerprint=fingerprint_of(raw),
+        research_fingerprint=fingerprint_of({name: raw[name] for name in RESEARCH_SECTIONS}),
         root=Path(root),
     )
 

@@ -13,6 +13,9 @@ import pandas as pd
 import pytest
 import yaml
 
+from quantcrypto.backtest.engine import CostModel
+from quantcrypto.backtest.market import Market, holding_returns
+from quantcrypto.backtest.portfolio import quantile_weights, to_holding_days
 from quantcrypto.config import DEFAULT_CONFIG_PATH, Config, parse_config
 from quantcrypto.data.sources.binance_vision import BinanceVisionSource, RemoteFile
 
@@ -222,6 +225,50 @@ def synthetic_open_by_hour(klines: pd.DataFrame, seed: int = 0) -> pd.DataFrame:
     table.insert(0, "date", klines["date"].to_numpy())
     table.insert(0, "symbol", klines["symbol"].to_numpy())
     return table
+
+
+# --------------------------------------------------------------------------------------
+# Petits marchés pour les tests des moteurs de backtest
+# --------------------------------------------------------------------------------------
+
+FREE = CostModel.free()
+COSTS = CostModel(fee_rate=5e-4, half_spread=2e-4, impact_coefficient=1.0, capital_usd=1e5, delisting_penalty=0.05, fallback_adv_usd=5e6)
+PRICES = {"A": [100, 110, 121, 121], "B": [50, 50, 45, 54], "C": [10, 9, 9, 9.9]}
+
+
+def make_market(
+    prices: dict[str, list[float]],
+    close: dict[str, list[float]] | None = None,
+    funding: dict[str, list[float]] | None = None,
+    adv: float = 1e9,
+    volatility: float = 0.8,
+) -> Market:
+    """Petit marché : une ligne par jour. `prices` = prix d'exécution ; NaN = le contrat ne cote pas."""
+    dates = pd.date_range("2024-01-01", periods=len(next(iter(prices.values()))), freq="D")
+    price = pd.DataFrame(prices, index=dates, dtype=float)
+    closes = price if close is None else pd.DataFrame(close, index=dates, dtype=float)
+    returns, delisted = holding_returns(price, closes)
+    paid = pd.DataFrame(0.0, index=dates, columns=price.columns) if funding is None else pd.DataFrame(funding, index=dates)
+    constant = lambda value: pd.DataFrame(value, index=dates, columns=price.columns)  # noqa: E731
+    return Market(price, returns, delisted, paid, constant(adv), constant(volatility), delay_hours=1)
+
+
+def always(market: Market, weights: dict[str, float]) -> pd.DataFrame:
+    """Les mêmes poids visés chaque jour de détention."""
+    return pd.DataFrame(weights, index=market.dates, columns=market.symbols).astype(float).fillna(0.0)
+
+
+def random_market(n_days: int = 500, n_assets: int = 60, seed: int = 0, daily_vol: float = 0.03) -> Market:
+    """Marché sans aucune structure : des rendements indépendants, de moyenne nulle."""
+    rng = np.random.default_rng(seed)
+    returns = rng.normal(0.0, daily_vol, (n_days, n_assets))
+    prices = 100 * np.exp(np.cumsum(returns - daily_vol**2 / 2, axis=0))
+    return make_market({f"A{i:02d}": prices[:, i].tolist() for i in range(n_assets)}, adv=5e7)
+
+
+def decile_portfolio(market: Market, score: pd.DataFrame, max_weight: float | None = None) -> pd.DataFrame:
+    weights = quantile_weights(score, market.volatility, 0.10, long_short=True, max_weight=max_weight)
+    return to_holding_days(weights, market.dates, market.symbols)
 
 
 def scale_prices(frame: pd.DataFrame, mask: pd.Series, factor: float) -> None:

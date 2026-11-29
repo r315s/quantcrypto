@@ -15,56 +15,16 @@ import pytest
 
 from quantcrypto.backtest.engine import CostModel, simulate, simulate_tranches
 from quantcrypto.backtest.labels import forward_returns, last_label_day, relative
-from quantcrypto.backtest.market import Market, holding_returns
+from quantcrypto.backtest.market import Market
 from quantcrypto.backtest.metrics import beta_to, by_year, contributions, newey_west_tstat, performance
-from quantcrypto.backtest.portfolio import equal_weights, quantile_weights, single_asset, to_holding_days
+from quantcrypto.backtest.portfolio import equal_weights, quantile_weights, single_asset, to_holding_days, tranche_average
 
-FREE = CostModel.free()
-
-
-def make_market(
-    prices: dict[str, list[float]],
-    close: dict[str, list[float]] | None = None,
-    funding: dict[str, list[float]] | None = None,
-    adv: float = 1e9,
-    volatility: float = 0.8,
-) -> Market:
-    """Petit marché : une ligne par jour. `prices` = prix d'exécution ; NaN = le contrat ne cote pas."""
-    dates = pd.date_range("2024-01-01", periods=len(next(iter(prices.values()))), freq="D")
-    price = pd.DataFrame(prices, index=dates, dtype=float)
-    closes = price if close is None else pd.DataFrame(close, index=dates, dtype=float)
-    returns, delisted = holding_returns(price, closes)
-    paid = pd.DataFrame(0.0, index=dates, columns=price.columns) if funding is None else pd.DataFrame(funding, index=dates)
-    constant = lambda value: pd.DataFrame(value, index=dates, columns=price.columns)  # noqa: E731
-    return Market(price, returns, delisted, paid, constant(adv), constant(volatility), delay_hours=1)
-
-
-def always(market: Market, weights: dict[str, float]) -> pd.DataFrame:
-    """Les mêmes poids visés chaque jour de détention."""
-    return pd.DataFrame(weights, index=market.dates, columns=market.symbols).astype(float).fillna(0.0)
-
-
-def random_market(n_days: int = 500, n_assets: int = 60, seed: int = 0, daily_vol: float = 0.03) -> Market:
-    """Marché sans aucune structure : des rendements indépendants, de moyenne nulle."""
-    rng = np.random.default_rng(seed)
-    returns = rng.normal(0.0, daily_vol, (n_days, n_assets))
-    prices = 100 * np.exp(np.cumsum(returns - daily_vol**2 / 2, axis=0))
-    return make_market({f"A{i:02d}": prices[:, i].tolist() for i in range(n_assets)}, adv=5e7)
-
-
-def decile_portfolio(market: Market, score: pd.DataFrame) -> pd.DataFrame:
-    weights = quantile_weights(score, market.volatility, 0.10, long_short=True)
-    return to_holding_days(weights, market.dates, market.symbols)
-
-
-COSTS = CostModel(fee_rate=5e-4, half_spread=2e-4, impact_coefficient=1.0, capital_usd=1e5, delisting_penalty=0.05, fallback_adv_usd=5e6)
-
+from conftest import COSTS, FREE, PRICES, always, decile_portfolio, make_market, random_market
 
 # --------------------------------------------------------------------------------------
 # 1. Portefeuille équipondéré contre un calcul à la main
 # --------------------------------------------------------------------------------------
-
-PRICES = {"A": [100, 110, 121, 121], "B": [50, 50, 45, 54], "C": [10, 9, 9, 9.9]}
+# PRICES (dans conftest) : A 100, 110, 121, 121 ; B 50, 50, 45, 54 ; C 10, 9, 9, 9,9.
 # Rendements de détention :  jour 0 : A +10 %, B 0 %, C -10 %
 #                            jour 1 : A +10 %, B -10 %, C 0 %
 #                            jour 2 : A 0 %, B +20 %, C +10 %      (le jour 3 n'a pas de lendemain)
@@ -327,6 +287,35 @@ def test_a_wiped_out_portfolio_stops_trading():
     assert simulate(market, always(market, {"A": 1.0}), FREE).ruined_on is None
 
 
+def test_daily_control_cuts_a_position_that_has_grown_too_large():
+    # Vendu pour 10 % du capital, le contrat triple pendant le jour 0 : la position dérive à -37,5 %.
+    market = make_market({"A": [100, 300, 300, 300, 300], "B": [10, 10, 10, 10, 10]})
+    targets = always(market, {"A": -0.10, "B": 0.10})
+    drifting = simulate(market, targets, FREE, rebalance_every=7)
+    assert drifting.daily["net"].iloc[0] == pytest.approx(-0.20)
+    assert drifting.weights["A"].tolist() == pytest.approx([-0.10, -0.375, -0.375, -0.375])
+    assert drifting.n_control_trades == 0
+
+    # Avec le contrôle quotidien (seuil 15 %, plafond 10 %), elle est ramenée à -10 % dès le lendemain.
+    fee = CostModel(fee_rate=0.001, half_spread=0.0, impact_coefficient=0.0, capital_usd=1.0, delisting_penalty=0.0, fallback_adv_usd=1.0)
+    controlled = simulate(market, targets, fee, rebalance_every=7, control=(0.15, 0.10))
+    assert controlled.n_control_trades == 1
+    assert controlled.weights["A"].iloc[1] == pytest.approx(-0.10)
+    # Le rachat est payé : 27,5 % du capital traités, plus un ajustement infime dû aux frais du premier jour.
+    assert controlled.daily["turnover"].iloc[1] == pytest.approx(0.275, abs=1e-3)
+    assert controlled.daily["fees"].iloc[1] == pytest.approx(-0.001 * controlled.daily["turnover"].iloc[1])
+    assert controlled.daily["turnover"].iloc[2:].sum() == 0  # plus rien à corriger ensuite
+
+    # Sous le seuil, le contrôle ne touche à rien.
+    calm = simulate(market, always(market, {"B": 0.12}), FREE, rebalance_every=7, control=(0.15, 0.10))
+    assert calm.n_control_trades == 0 and calm.weights["B"].tolist() == pytest.approx([0.12] * 4)
+
+    # Par tranches : chaque tranche est contrôlée par rapport à son propre capital.
+    whole, tranches = simulate_tranches(market, targets, FREE, rebalance_every=2, control=(0.15, 0.10))
+    assert whole.n_control_trades == sum(t.n_control_trades for t in tranches) == 1
+    assert whole.weights["A"].abs().iloc[1:].max() <= 0.15
+
+
 def test_a_loss_on_the_first_day_is_already_a_drawdown():
     returns = pd.Series([-0.10, 0.0, 0.05], index=pd.date_range("2024-01-01", periods=3, freq="D"))
     assert performance(returns)["max_drawdown"] == pytest.approx(-0.10)  # mesurée depuis le capital de départ
@@ -364,6 +353,53 @@ def test_groups_follow_the_number_of_scored_contracts():
     weights = quantile_weights(score, volatility, 0.10, long_short=True)
     assert ((weights > 0).sum(axis=1).tolist(), (weights < 0).sum(axis=1).tolist()) == ([6, 5, 0], [6, 5, 0])
     assert weights.iloc[1][weights.iloc[1] > 0].index.tolist() == ["S50", "S51", "S52", "S53", "S54"]
+
+
+def test_the_cap_spreads_the_excess_over_the_rest_of_the_group():
+    dates = pd.date_range("2024-01-01", periods=3, freq="D")
+    names = [f"S{i}" for i in range(12)]
+    score = pd.DataFrame(np.tile(np.arange(12.0), (3, 1)), index=dates, columns=names)
+    volatility = pd.DataFrame(1.0, index=dates, columns=names)
+    # Jour 0 : un contrat cinq fois plus calme que les cinq autres du groupe acheté.
+    volatility.loc[dates[0], "S11"] = 0.2
+    # Jour 1 : deux contrats très calmes ; le plafond doit s'appliquer en cascade.
+    volatility.loc[dates[1], ["S11", "S10"]] = [0.1, 0.2]
+    # Jour 2 : deux contrats non notés. Restent dix contrats : groupes de cinq, tout juste au plafond.
+    score.loc[dates[2], ["S6", "S7"]] = np.nan
+
+    free = quantile_weights(score, volatility, 0.5, long_short=False)  # sans plafond, pour comparer
+    assert free.loc[dates[0], "S11"] == pytest.approx(0.5)  # 5 / (5 + 5 x 1) du groupe : la moitié du portefeuille
+
+    weights = quantile_weights(score, volatility, 0.5, long_short=True, max_weight=0.10)
+    long = weights.where(weights > 0, 0.0)
+    assert weights.abs().to_numpy().max() <= 0.10 + 1e-12
+    # Jour 0 : sans plafond S11 pèserait 25 % ; plafonné à 10 %, les 40 % restants vont aux cinq autres.
+    assert long.loc[dates[0], "S11"] == pytest.approx(0.10)
+    assert long.loc[dates[0], ["S6", "S7", "S8", "S9", "S10"]].tolist() == pytest.approx([0.08] * 5)
+    # Jour 1 : S11 et S10 plafonnés, les 30 % restants partagés entre les quatre autres.
+    assert long.loc[dates[1], ["S10", "S11"]].tolist() == pytest.approx([0.10, 0.10])
+    assert long.loc[dates[1], ["S6", "S7", "S8", "S9"]].tolist() == pytest.approx([0.075] * 4)
+    assert long.loc[dates[:2]].sum(axis=1).tolist() == pytest.approx([0.5, 0.5])
+    # Jour 2 : dix contrats notés, groupes de cinq ; mais S6 et S7 manquent : S5 entre dans le groupe acheté.
+    assert long.loc[dates[2]].sum() == pytest.approx(0.5) and (long.loc[dates[2]] > 0).sum() == 5
+    # Les ventes sont plafonnées de la même façon.
+    assert weights.where(weights < 0, 0.0).sum(axis=1).tolist() == pytest.approx([-0.5, -0.5, -0.5])
+
+    # Un groupe trop petit reste sous-investi plutôt que de dépasser le plafond.
+    small = quantile_weights(score.iloc[:1, :8], volatility.iloc[:1, :8], 0.5, long_short=False, max_weight=0.10).iloc[0]
+    assert small.sum() == pytest.approx(0.40) and small[small > 0].tolist() == pytest.approx([0.10] * 4)
+
+
+def test_tranches_add_up_to_the_average_of_the_last_daily_portfolios():
+    dates = pd.date_range("2024-01-01", periods=4, freq="D")
+    daily = pd.DataFrame({"A": [1.0, 0.0, -1.0, 0.0], "B": [0.0, 1.0, 1.0, 1.0]}, index=dates)
+    net = tranche_average(daily, 2)
+    # Jour 0 : une seule tranche a commencé, l'autre est en liquidités. Ensuite : moyenne de deux jours.
+    assert net["A"].tolist() == pytest.approx([0.5, 0.5, -0.5, -0.5])
+    assert net["B"].tolist() == pytest.approx([0.0, 0.5, 1.0, 1.0])
+    pd.testing.assert_frame_equal(tranche_average(daily, 1), daily)
+    with pytest.raises(ValueError, match="holding_days"):
+        tranche_average(daily, 0)
 
 
 def test_equal_weights_and_single_asset():

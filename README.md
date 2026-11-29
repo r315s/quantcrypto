@@ -14,7 +14,7 @@ publiques, construit des signaux et les teste sur le passé.
 | 1 | Structure, téléchargement, contrôle qualité des données | faite |
 | 2 | Univers, features et tests anti look-ahead | faite |
 | 3 | Baselines et moteur de backtest avec coûts | faite |
-| 4 | Modèles ML et validation walk-forward | à faire |
+| 4 | Modèles ML et validation walk-forward | faite : aucun edge crédible |
 | 5 | Rapport, robustesse, puis évaluation unique sur le holdout | à faire |
 
 ## Installation et commandes
@@ -27,6 +27,7 @@ uv run quantcrypto download      # télécharge ce qui manque, puis reconstruit 
 uv run quantcrypto qc            # contrôle qualité ; écrit reports/qc/binance/qc_report.html
 uv run quantcrypto features      # univers et features ; écrit reports/features/binance/features_report.html
 uv run quantcrypto backtest      # moteur, IC, stratégies de référence ; écrit reports/backtest/binance/backtest_report.html
+uv run quantcrypto models        # phase 4 ; écrit reports/models/binance/phase4_report.html
 uv run pytest                    # tests automatiques (aucun n'a besoin d'Internet)
 ```
 
@@ -490,3 +491,58 @@ Les archives de Binance (`data.binance.vision`) n'en ont pas besoin.
 * Les dates de début, de fin et de holdout sont écrites dans la config, jamais calculées à
   partir de la date du jour.
 * Chaque fichier téléchargé est vérifié contre l'empreinte MD5 publiée par le dépôt.
+
+## Phase 4 : modèles et validation walk-forward
+
+Le plan complet (expériences, grilles de réglages, critères de décision) est dans
+`experiments/plan_phase4.md`. Il a été écrit, et son empreinte inscrite au journal
+(`uv run quantcrypto plan experiments/plan_phase4.md`), **avant** le premier lancement.
+
+### Règles d'exécution d'un petit compte
+
+Le moteur `backtest/account.py` simule un vrai compte de 1 000 USD :
+
+* les sept tranches hebdomadaires sont additionnées en **une seule cible nette** ; on ne
+  traite chaque jour que la différence avec les positions détenues ;
+* **plafond** de 10 % du capital par contrat dans la cible, et **contrôle quotidien** : une
+  position qui dépasse 15 % est ramenée à 10 %, coûts compris ;
+* **zone de non-trading** : pas d'ordre si l'écart est inférieur à 0,5 % du capital ou au
+  montant minimum de l'exchange ;
+* **montant minimum et pas de quantité** de chaque contrat, tirés de la réponse officielle
+  `GET /fapi/v1/exchangeInfo` de Binance (instantané du 2026-11-27), convertie par
+  `uv run quantcrypto trading-rules --from-json <fichier> --snapshot <date>` en
+  `config/reference/binance_trading_rules.csv`. Pour les 29 contrats disparus de la liste
+  officielle, le pas est déduit des volumes horaires (un volume est un multiple du pas ; la
+  méthode retrouve le pas officiel dans 96 % des cas) et le minimum vaut 5 USD. Limite : les
+  règles du jour de l'instantané sont appliquées à tout l'historique.
+
+Le même code simule aussi le portefeuille **théorique** (quantités libres, aucune contrainte),
+pour mesurer ce que coûtent les contraintes réelles.
+
+### Modèles
+
+Cible : rang du rendement à 7 jours parmi les contrats du jour. Réentraînement mensuel, 16 jours
+d'écart (purge + embargo) entre l'entraînement et le test, réglages choisis sur la fin de la
+seule période d'entraînement. Un garde-fou arrête tout si une cible d'entraînement n'était pas
+encore connue le jour du réentraînement, et un test réécrit le futur pour vérifier qu'aucune
+prévision passée ne bouge.
+
+### Résultats (compte de 1 000 USD exécutable, après coûts)
+
+| Stratégie | Période | IC à 7 j | Sharpe | Coûts × 2 |
+|---|---|---|---|---|
+| Funding (nouvelles règles) | 2020-12 → 2025-10 | – | +1,27 | +1,06 |
+| Momentum 30 j (nouvelles règles) | 2020-12 → 2025-10 | – | +0,70 | +0,55 |
+| Baseline (mom_30 + funding) | P1 : 2022 → 2025-10 | −0,01 | +0,59 | +0,43 |
+| Ridge | P1 | +0,10 | −0,34 | −0,49 |
+| LightGBM | P1 | +0,12 | −0,02 | −0,22 |
+| LightGBM, entraîné depuis 2022 | P2 : 2023-02 → 2025-10 | +0,14 | +0,26 | +0,14 |
+| LightGBM + open interest, depuis 2022 | P2 | +0,14 | 0,00 | −0,10 |
+
+Références sur les mêmes périodes : funding +0,75 (P1) et +0,65 (P2) ; BTC acheté et conservé
++0,56 (P1) et +1,23 (P2).
+
+**Conclusion : pas d'edge statistiquement crédible.** Aucun modèle ne remplit les critères
+fixés d'avance. Les modèles classent bien les contrats (ils évitent surtout les plus volatils),
+mais les rares envolées des contrats vendus et les coûts effacent le gain. Le funding, meilleure
+stratégie du projet, a un Deflated Sharpe de 32 % après 49 essais, loin des 95 % requis.

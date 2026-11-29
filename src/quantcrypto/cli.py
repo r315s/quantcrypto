@@ -5,8 +5,11 @@
     uv run quantcrypto qc           contrôle qualité des données et rapport
     uv run quantcrypto features     univers et features : rapport et contrôle anti look-ahead
     uv run quantcrypto backtest     moteur de backtest, IC des features et stratégies de référence
+    uv run quantcrypto models       phase 4 : modèles en walk-forward et verdict
+    uv run quantcrypto plan         inscrit au journal l'empreinte d'un plan d'expériences
     uv run quantcrypto compare      compare deux jeux de données (deux exchanges, par exemple)
     uv run quantcrypto reference    met à jour la liste officielle des contrats (à partir d'un fichier JSON)
+    uv run quantcrypto trading-rules  met à jour le montant minimum et le pas de quantité de chaque contrat
 """
 
 from __future__ import annotations
@@ -85,6 +88,27 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
     return 1 if study.suspicious() else 0
 
 
+def _cmd_models(args: argparse.Namespace) -> int:
+    from quantcrypto.models.study import run_phase4
+    from quantcrypto.reports.phase4_report import console_summary, write_report
+
+    cfg = load_config(args.config)
+    study = run_phase4(cfg)
+    report_path = write_report(study)
+    print(console_summary(study))
+    print(f"\nRapport : {report_path}")
+    return 1 if study.suspicious() else 0
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    from quantcrypto.backtest import journal
+
+    cfg = load_config(args.config)
+    entry = journal.register_plan(cfg, args.path)
+    print(f"Plan inscrit au journal : {entry['path']}\n  empreinte SHA-256 : {entry['sha256']}\n  date : {entry['time']}")
+    return 0
+
+
 def _cmd_compare(args: argparse.Namespace) -> int:
     from quantcrypto.data.compare import compare_configs, format_comparison
 
@@ -101,6 +125,33 @@ def _cmd_reference(args: argparse.Namespace) -> int:
     target = cfg.root / "config" / "reference" / f"{cfg.data.exchange}_contracts.csv"
     frame = write_reference(args.from_json, target)
     print(f"{len(frame)} contrats écrits dans {target}")
+    return 0
+
+
+def _cmd_trading_rules(args: argparse.Namespace) -> int:
+    import json
+
+    from quantcrypto.data import trading_rules as tr
+    from quantcrypto.data.schema import KLINES, KLINES_1H
+    from quantcrypto.data.store import Store
+
+    cfg = load_config(args.config)
+    store = Store(cfg)
+    with open(args.from_json, encoding="utf-8") as handle:
+        official = tr.rules_from_exchange_info(json.load(handle), cfg.data.quote)
+    symbols = sorted(store.read(KLINES.name, columns=["symbol"])["symbol"].unique())
+    inferred = tr.infer_steps(store.read(KLINES_1H.name, columns=["symbol", "volume"]))
+    frame = tr.build_trading_rules(official, inferred, symbols, cfg.backtest.default_min_notional_usd, args.snapshot)
+    tr.write_rules(frame, tr.rules_path(cfg))
+    check = tr.agreement(official, inferred)
+    counts = frame["source"].value_counts()
+    print(f"{len(frame)} contrats écrits dans {tr.rules_path(cfg)}")
+    for source, count in counts.items():
+        print(f"  {source:20s} {count}")
+    print(
+        f"Contrôle du pas déduit des volumes, sur les {check['n']} contrats qui ont aussi un pas officiel : "
+        f"identique {check['same']:.1%}, plus fin {check['finer']:.1%}, plus grossier {check['coarser']:.1%}"
+    )
     return 0
 
 
@@ -153,6 +204,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     backtest.set_defaults(func=_cmd_backtest)
 
+    models = commands.add_parser("models", help="phase 4 : modèles en walk-forward, références, Deflated Sharpe (tout est journalisé)")
+    models.set_defaults(func=_cmd_models)
+
+    plan = commands.add_parser("plan", help="inscrit au journal l'empreinte d'un plan d'expériences, avant de le lancer")
+    plan.add_argument("path", help="fichier du plan, par exemple experiments/plan_phase4.md")
+    plan.set_defaults(func=_cmd_plan)
+
     compare = commands.add_parser("compare", help="compare les bougies de cette config à celles d'une autre")
     compare.add_argument("other", help="fichier YAML de l'autre jeu de données (par exemple config/default.yaml)")
     compare.set_defaults(func=_cmd_compare)
@@ -162,6 +220,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     reference.add_argument("--from-json", required=True, help="fichier JSON renvoyé par /fapi/v1/exchangeInfo")
     reference.set_defaults(func=_cmd_reference)
+
+    rules = commands.add_parser(
+        "trading-rules", help="tire d'un instantané exchangeInfo le montant minimum et le pas de quantité de chaque contrat"
+    )
+    rules.add_argument("--from-json", required=True, help="fichier JSON renvoyé par /fapi/v1/exchangeInfo")
+    rules.add_argument("--snapshot", required=True, help="date de l'instantané, par exemple 2026-11-27")
+    rules.set_defaults(func=_cmd_trading_rules)
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")

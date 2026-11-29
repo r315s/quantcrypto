@@ -62,7 +62,11 @@ class CostModel:
         return cls(0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0)
 
     def slippage_rate(self, traded: np.ndarray, adv: np.ndarray, volatility: np.ndarray) -> np.ndarray:
-        """Slippage par unité de montant traité, pour des ordres de taille `traded` (fraction du capital).
+        """Slippage par unité de montant traité, pour des ordres de taille `traded` (fraction du capital)."""
+        return self.slippage_rate_usd(traded * self.capital_usd, adv, volatility)
+
+    def slippage_rate_usd(self, traded_usd: np.ndarray, adv: np.ndarray, volatility: np.ndarray) -> np.ndarray:
+        """Slippage par unité de montant traité, pour des ordres de `traded_usd` dollars.
 
         Loi en racine carrée, usuelle pour l'impact de marché : traiter quatre fois plus gros
         coûte deux fois plus cher par dollar. La volatilité journalière donne l'échelle.
@@ -70,7 +74,7 @@ class CostModel:
         adv = np.where(np.isfinite(adv) & (adv > 0), adv, self.fallback_adv_usd)
         typical = np.nanmedian(volatility) if np.isfinite(volatility).any() else 1.0
         daily_vol = np.where(np.isfinite(volatility), volatility, typical) / np.sqrt(DAYS_PER_YEAR)
-        participation = traded * self.capital_usd / adv
+        participation = traded_usd / adv
         return self.multiplier * (self.half_spread + self.impact_coefficient * daily_vol * np.sqrt(participation))
 
 
@@ -82,6 +86,9 @@ class BacktestResult:
     n_delisting_exits: int  # positions fermées de force par une radiation
     n_stale_positions: int  # positions sans rendement connu (ne devrait jamais arriver)
     ruined_on: pd.Timestamp | None = None  # jour où le capital a été entièrement perdu, s'il y en a un
+    n_control_trades: int = 0  # positions ramenées de force sous le plafond par le contrôle quotidien
+    equity: pd.Series | None = None  # capital en dollars au début de chaque jour (moteur « compte » seulement)
+    trading: pd.DataFrame | None = None  # ordres passés, bloqués ou évités, jour par jour (moteur « compte » seulement)
 
 
 COLUMNS = ["gross", "fees", "slippage", "funding", "delisting", "net", "turnover", "long", "short", "n_long", "n_short"]
@@ -94,6 +101,7 @@ def simulate(
     rebalance_every: int = 1,
     start: pd.Timestamp | None = None,
     end: pd.Timestamp | None = None,
+    control: tuple[float, float] | None = None,
 ) -> BacktestResult:
     """Simule un portefeuille. Ne tient aucun journal : pour une stratégie, passer par `experiments.run`.
 
@@ -101,6 +109,9 @@ def simulate(
     `rebalance_every` : 1 = tous les jours, 7 = une fois par semaine à partir du premier jour simulé
     (un jour de la semaine arbitraire : pour une stratégie, préférer `simulate_tranches`).
     `start`, `end` : premier et dernier jour de détention (par défaut, tout ce que les données permettent).
+    `control` : (seuil, plafond). Contrôle quotidien : une position qui dépasse `seuil` en valeur
+    absolue est ramenée à `plafond`, en payant les coûts de la transaction. Entre deux
+    rebalancements, une position vendue qui s'envole grossit toute seule : ce contrôle l'arrête.
     """
     dates, symbols = market.dates, market.symbols
     last = market.last_holding_day if end is None else min(pd.Timestamp(end), market.last_holding_day)
@@ -123,21 +134,28 @@ def simulate(
     rows = np.zeros((n_days, len(COLUMNS)))
     held = np.zeros((n_days, n_symbols))
     weights = np.zeros(n_symbols)
-    n_untradable = n_exits = n_stale = 0
+    n_untradable = n_exits = n_stale = n_control = 0
     ruined_on = None
 
     for step, day in enumerate(range(first_index, last_index + 1)):
-        fees = slippage = turnover = 0.0
+        trade = np.zeros(n_symbols)
         if step % rebalance_every == 0:
             wanted = targets[day]
             can_trade = tradable[day]
             n_untradable += int(((wanted != 0) & ~can_trade).sum())
             trade = np.where(can_trade, wanted - weights, 0.0)
-            traded = np.abs(trade)
-            turnover = traded.sum()
-            fees = costs.multiplier * costs.fee_rate * turnover
-            slippage = float((costs.slippage_rate(traded, adv[day], volatility[day]) * traded).sum())
-            weights = weights + trade
+        if control is not None:
+            threshold, ceiling = control
+            after = weights + trade
+            over = (np.abs(after) > threshold) & tradable[day]
+            if over.any():
+                n_control += int(over.sum())
+                trade = np.where(over, np.sign(after) * ceiling - weights, trade)
+        traded = np.abs(trade)
+        turnover = traded.sum()
+        fees = costs.multiplier * costs.fee_rate * turnover
+        slippage = float((costs.slippage_rate(traded, adv[day], volatility[day]) * traded).sum()) if turnover > 0 else 0.0
+        weights = weights + trade
 
         held[step] = weights
         open_positions = weights != 0
@@ -176,6 +194,7 @@ def simulate(
         n_delisting_exits=n_exits,
         n_stale_positions=n_stale,
         ruined_on=ruined_on,
+        n_control_trades=n_control,
     )
 
 
@@ -186,6 +205,7 @@ def simulate_tranches(
     rebalance_every: int,
     start: pd.Timestamp | None = None,
     end: pd.Timestamp | None = None,
+    control: tuple[float, float] | None = None,
 ) -> tuple[BacktestResult, list[BacktestResult]]:
     """Rebalancement espacé, sans jour de départ arbitraire.
 
@@ -207,10 +227,12 @@ def simulate_tranches(
     if rebalance_every < 2:
         raise ValueError("les tranches n'ont de sens que pour un rebalancement espacé (au moins 2 jours)")
     sliced = replace(costs, capital_usd=costs.capital_usd / rebalance_every)
-    tranches = [simulate(market, target_weights, sliced, rebalance_every, start, end)]
+    # Le contrôle quotidien s'applique à chaque tranche, par rapport à son propre capital : si
+    # aucune tranche ne dépasse le seuil, le compte entier ne le dépasse pas non plus.
+    tranches = [simulate(market, target_weights, sliced, rebalance_every, start, end, control)]
     index = tranches[0].daily.index
     for offset in range(1, min(rebalance_every, len(index))):
-        tranches.append(simulate(market, target_weights, sliced, rebalance_every, index[offset], end))
+        tranches.append(simulate(market, target_weights, sliced, rebalance_every, index[offset], end, control))
 
     n_days, n_columns = len(index), len(COLUMNS)
     rows = np.zeros((rebalance_every, n_days, n_columns))
@@ -248,5 +270,6 @@ def simulate_tranches(
         n_delisting_exits=int(forced.sum()),  # une radiation compte une fois, même si plusieurs tranches détenaient le contrat
         n_stale_positions=sum(t.n_stale_positions for t in tranches),
         ruined_on=ruined_on,
+        n_control_trades=sum(t.n_control_trades for t in tranches),
     )
     return whole, tranches

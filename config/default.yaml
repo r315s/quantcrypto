@@ -52,10 +52,22 @@ execution:
   delay_hours: 1
 
 backtest:
-  # Le capital n'intervient que dans le slippage : plus on traite gros par rapport au volume
-  # du contrat, plus on déplace le prix contre soi.
-  capital_usd: 100000
+  # Capital du compte simulé. Il joue deux fois : dans le slippage (plus on traite gros par
+  # rapport au volume du contrat, plus on déplace le prix contre soi) et dans les contraintes
+  # de l'exchange (avec un petit compte, certains ordres sont sous le montant minimum).
+  capital_usd: 1000
+  sensitivity_capital_usd: 100000   # second capital, pour voir ce qui change avec la taille du compte
   quantile: 0.10                # part de l'univers dans chaque groupe extrême (0.10 = déciles)
+  # Garde-fous de taille de position (décidés à la fin de la phase 3).
+  max_weight: 0.10              # plafond par contrat dans le portefeuille visé, en fraction du capital
+  control_weight: 0.15          # contrôle quotidien : au-delà, la position est ramenée à max_weight
+  # Horizon principal : chaque position est tenue 7 jours. Le portefeuille visé du jour est la
+  # moyenne des 7 derniers portefeuilles quotidiens (7 « tranches » additionnées en un seul compte).
+  holding_days: 7
+  # Zone de non-trading : pas d'ordre si l'écart entre la position visée et la position détenue
+  # est inférieur à ce seuil (en fraction du capital) ou au montant minimum de l'exchange.
+  min_trade_weight: 0.005
+  default_min_notional_usd: 5.0 # montant minimum supposé pour un contrat absent de la liste officielle
   fee_bps: 5.0                  # frais « taker » : 0,05 % du montant de chaque transaction
   half_spread_bps: 2.0          # demi-écart entre le meilleur acheteur et le meilleur vendeur
   impact_coefficient: 1.0       # impact de marché = coefficient x volatilité journalière
@@ -113,6 +125,30 @@ features:
   regime_symbol: BTCUSDT        # le marché de référence pour les variables de régime
   regime_window: 30
   normalization: rank           # rank (rang dans la journée) ou zscore (écart à la moyenne de la journée)
+
+model:
+  # Phase 4. La liste des expériences est fixée dans experiments/plan_phase4.md : ces valeurs
+  # en sont la transcription, elles ne se règlent pas d'après les résultats.
+  target_horizon: 7             # on prévoit le rang du rendement relatif à 7 jours
+  embargo_days: 7               # marge ajoutée à la purge entre l'entraînement et le test
+  min_train_days: 365           # il faut au moins un an de données pour entraîner un premier modèle
+  validation_days: 180          # fin de la période d'entraînement, réservée au choix des réglages
+  ridge_lambdas: [0.001, 0.01, 0.1, 1.0]    # du moins régularisé au plus régularisé
+  lgbm_n_estimators: [50, 150]              # nombre d'arbres
+  lgbm_min_data_in_leaf: [200, 1000]        # taille minimale d'une feuille
+  lgbm_max_depth: 3
+  lgbm_num_leaves: 8
+  lgbm_learning_rate: 0.05
+  lgbm_feature_fraction: 0.8
+  lgbm_bagging_fraction: 0.8
+  lgbm_lambda_l2: 10.0
+  lgbm_num_threads: 4
+  # Critères de décision (section F du plan).
+  win_margin: 0.3               # avance de Sharpe exigée sur chaque référence
+  win_probability: 0.95         # probabilité exigée que le Sharpe dépasse celui de chaque référence
+  min_deflated_sharpe: 0.95
+  bootstrap_block_days: 20      # rééchantillonnage par blocs : longueur d'un bloc
+  bootstrap_draws: 5000
 
 quality:
   # Seuils du contrôle qualité. Ils servent à SIGNALER, jamais à supprimer : en crypto,

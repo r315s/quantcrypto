@@ -51,6 +51,22 @@ def record(cfg: Config, entry: dict) -> dict:
     return full
 
 
+def register_plan(cfg: Config, path: Path) -> dict:
+    """Inscrit au journal l'empreinte d'un plan d'expériences, AVANT de lancer ces expériences.
+
+    Le journal est daté et on n'y fait qu'ajouter : l'empreinte prouve que le plan existait
+    sous cette forme avant les résultats. Si le plan est modifié ensuite (pour y noter un
+    écart, par exemple), on l'inscrit de nouveau : les deux empreintes restent visibles.
+    """
+    path = Path(path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    try:
+        shown = path.resolve().relative_to(cfg.root.resolve()).as_posix()
+    except ValueError:
+        shown = path.name
+    return record(cfg, {"kind": "plan", "name": path.stem, "strategy_key": digest[:16], "path": shown, "sha256": digest})
+
+
 def load(cfg: Config) -> pd.DataFrame:
     """Le journal sous forme de tableau (une colonne par champ, les champs imbriqués étant aplatis)."""
     path = journal_path(cfg)
@@ -61,9 +77,43 @@ def load(cfg: Config) -> pd.DataFrame:
     return pd.json_normalize(entries)
 
 
-def count_trials(cfg: Config, kinds: tuple[str, ...] = ("baseline", "model")) -> int:
-    """Nombre de stratégies DISTINCTES essayées jusqu'ici (hors contrôles du moteur)."""
-    journal = load(cfg)
-    if journal.empty:
-        return 0
-    return int(journal.loc[journal["kind"].isin(kinds), "strategy_key"].nunique())
+TRIAL_KINDS = ("baseline", "model")  # ce qui compte comme une tentative de gagner de l'argent
+
+
+def entries(cfg: Config) -> list[dict]:
+    """Les lignes du journal, telles qu'elles ont été écrites."""
+    path = journal_path(cfg)
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+def trial_identity(entry: dict) -> str:
+    """Identité d'une stratégie : son type, son nom et tout ce qui la définit (`params`).
+
+    Elle ne dépend ni du niveau de coûts, ni de la période, ni de la date du lancement, ni des
+    réglages de la config qui ne concernent pas la stratégie. Relancer la même stratégie, ou la
+    rejouer sur une sous-période, ne crée donc pas un nouvel essai ; changer quoi que ce soit à
+    sa définition en crée un.
+    """
+    payload = json.dumps([entry.get("kind"), entry.get("name"), entry.get("params")], sort_keys=True, default=str, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def trials(cfg: Config, kinds: tuple[str, ...] = TRIAL_KINDS) -> dict[str, dict]:
+    """Une ligne par stratégie distincte : la plus récente à coûts x 1 (à défaut, la plus récente)."""
+    latest: dict[str, dict] = {}
+    for entry in entries(cfg):
+        if entry.get("kind") not in kinds:
+            continue
+        identity = trial_identity(entry)
+        central = entry.get("costs", {}).get("multiplier", 1.0) == 1.0
+        if identity not in latest or central or latest[identity].get("costs", {}).get("multiplier", 1.0) != 1.0:
+            latest[identity] = entry
+    return latest
+
+
+def count_trials(cfg: Config, kinds: tuple[str, ...] = TRIAL_KINDS) -> int:
+    """Nombre de stratégies DISTINCTES essayées jusqu'ici (hors contrôles du moteur et sensibilités)."""
+    return len(trials(cfg, kinds))

@@ -7,6 +7,7 @@ Le taux sans risque est pris égal à zéro.
 from __future__ import annotations
 
 import math
+from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
@@ -98,6 +99,113 @@ def by_year(daily: pd.DataFrame) -> pd.DataFrame:
             }
         )
     return pd.DataFrame(rows)
+
+
+_NORMAL = NormalDist()
+_EULER = 0.5772156649015329  # constante d'Euler-Mascheroni
+
+
+def probabilistic_sharpe(sharpe: float, threshold: float, n_days: int, skew: float, excess_kurtosis: float) -> float:
+    """Probabilité que le vrai Sharpe dépasse `threshold`, vu ce qu'on a observé (Bailey et López de Prado).
+
+    Tout est en unités journalières (Sharpe non annualisé). Un Sharpe mesuré n'est qu'une
+    estimation : elle est d'autant moins sûre que l'historique est court, que les rendements
+    sont asymétriques vers le bas (`skew` négatif) et que les journées extrêmes sont fréquentes
+    (`excess_kurtosis` élevé).
+    """
+    if n_days < 2 or not np.isfinite(sharpe):
+        return float("nan")
+    variance = 1.0 - skew * sharpe + (excess_kurtosis + 2.0) / 4.0 * sharpe**2
+    if variance <= 0:
+        return float("nan")
+    return _NORMAL.cdf((sharpe - threshold) * math.sqrt(n_days - 1) / math.sqrt(variance))
+
+
+def expected_max_sharpe(n_trials: int, sharpe_variance: float) -> float:
+    """Meilleur Sharpe qu'on s'attend à obtenir PAR HASARD en essayant `n_trials` stratégies sans valeur.
+
+    `sharpe_variance` : dispersion des Sharpe d'un essai à l'autre. Plus on essaie de stratégies,
+    plus la meilleure paraît bonne, même si aucune ne vaut rien : c'est ce seuil qu'un résultat
+    doit dépasser pour être pris au sérieux.
+    """
+    if n_trials < 2 or sharpe_variance <= 0:
+        return 0.0
+    a = _NORMAL.inv_cdf(1.0 - 1.0 / n_trials)
+    b = _NORMAL.inv_cdf(1.0 - 1.0 / (n_trials * math.e))
+    return math.sqrt(sharpe_variance) * ((1.0 - _EULER) * a + _EULER * b)
+
+
+def deflated_sharpe(
+    sharpe: float, n_days: int, skew: float, excess_kurtosis: float, n_trials: int, sharpe_variance: float
+) -> dict[str, float]:
+    """Deflated Sharpe Ratio : probabilité que le Sharpe observé ne soit pas le simple fruit du nombre d'essais.
+
+    C'est la probabilité que le vrai Sharpe dépasse le meilleur Sharpe attendu par hasard parmi
+    `n_trials` essais. Au-dessus de 0,95, le résultat est difficile à attribuer à la chance.
+    """
+    threshold = expected_max_sharpe(n_trials, sharpe_variance)
+    return {
+        "threshold": threshold,
+        "deflated_sharpe": probabilistic_sharpe(sharpe, threshold, n_days, skew, excess_kurtosis),
+        "probabilistic_sharpe": probabilistic_sharpe(sharpe, 0.0, n_days, skew, excess_kurtosis),
+    }
+
+
+def sharpe_difference_bootstrap(a: pd.Series, b: pd.Series, block_days: int, draws: int, seed: int) -> dict[str, float]:
+    """La stratégie `a` a-t-elle vraiment un meilleur Sharpe que `b`, ou est-ce le hasard de la période ?
+
+    Rééchantillonnage par blocs : on recompose des milliers d'historiques possibles en tirant au
+    sort des blocs de `block_days` jours consécutifs (les mêmes jours pour les deux stratégies,
+    pour garder leur lien), et on compte la part de ces historiques où `a` fait mieux que `b`.
+    Des blocs plutôt que des jours isolés, parce que les jours qui se suivent se ressemblent.
+    """
+    both = pd.concat([a, b], axis=1, keys=["a", "b"], join="inner", sort=False).dropna()
+    n = len(both)
+    if n < 2 * block_days:
+        return {"probability": float("nan"), "difference": float("nan"), "low": float("nan"), "high": float("nan"), "n_days": float(n)}
+    values = both.to_numpy()
+    rng = np.random.default_rng(seed)
+    n_blocks = math.ceil(n / block_days)
+    starts = rng.integers(0, n, size=(draws, n_blocks))
+    index = ((starts[:, :, None] + np.arange(block_days)[None, None, :]) % n).reshape(draws, -1)[:, :n]
+    sample = values[index]  # tirages x jours x 2
+    mean, std = sample.mean(axis=1), sample.std(axis=1, ddof=1)
+    sharpe = np.where(std > 0, mean / np.where(std > 0, std, 1.0), np.nan) * math.sqrt(DAYS_PER_YEAR)
+    difference = sharpe[:, 0] - sharpe[:, 1]
+    observed = performance(both["a"])["sharpe"] - performance(both["b"])["sharpe"]
+    return {
+        "probability": float(np.nanmean(difference > 0)),
+        "difference": float(observed),
+        "low": float(np.nanquantile(difference, 0.05)),
+        "high": float(np.nanquantile(difference, 0.95)),
+        "n_days": float(n),
+    }
+
+
+def tail_risk(net: pd.Series, n_days: int = 5) -> dict[str, float]:
+    """Ce qui peut mal tourner : pires périodes, asymétrie, et dépendance à quelques journées.
+
+    * pire jour, pire semaine (7 jours glissants), pire mois (30 jours glissants), en rendement composé ;
+    * `skew` : asymétrie des rendements journaliers. Négative = les mauvaises surprises sont plus
+      violentes que les bonnes ;
+    * Sharpe sans les `n_days` meilleures journées, puis sans les `n_days` pires.
+    """
+    r = net.dropna()
+    if len(r) < 2 * n_days + 2:
+        return {}
+    growth = np.log1p(r.clip(lower=-0.999999))
+    worst = lambda window: float(np.expm1(growth.rolling(window).sum().min()))  # noqa: E731
+    ordered = r.sort_values()
+    return {
+        "worst_day": float(r.min()),
+        "worst_day_date": r.idxmin().date().isoformat(),
+        "worst_week": worst(7),
+        "worst_month": worst(30),
+        "skew": float(r.skew()),
+        "sharpe": performance(r)["sharpe"],
+        "sharpe_without_best": performance(ordered.iloc[:-n_days])["sharpe"],
+        "sharpe_without_worst": performance(ordered.iloc[n_days:])["sharpe"],
+    }
 
 
 def newey_west_tstat(values: pd.Series, lags: int) -> dict[str, float]:
